@@ -1,0 +1,359 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures
+// for the Plainora Flutter government services mobile app:
+//
+// Collection: users
+// Document ID: {userId} (matches Firebase Auth UID)
+// Fields:
+//   - name: string (required, 1..100 chars) - User display name
+//   - email: string (required, valid email, max 254 chars) - User email (PII)
+//   - role: string (required, enum: ['user', 'admin']) - Immutable for non-admins
+//   - preferredLanguage: string (required, enum: ['en', 'ta']) - UI language
+//   - createdAt: timestamp (optional, immutable if set) - Account creation time
+//   - updatedAt: timestamp (optional) - Last profile update time
+//
+// Collection: notices
+// Document ID: {noticeId}
+// Fields:
+//   - title: string (required, 1..200 chars) - Notice title
+//   - description: string (required, 1..10000 chars) - Full description
+//   - simpleSummary: string (required, 1..2000 chars) - Plain-language summary
+//   - category: string (required, 1..100 chars) - Category name/ID
+//   - eligibility: list<string> (required, max 50 items) - Eligibility criteria
+//   - requiredDocuments: list<string> (required, max 50 items) - Required documents
+//   - applicationSteps: list<string> (required, max 50 items) - Step-by-step guide
+//   - publishedDate: timestamp (required) - Date published
+//   - lastDate: timestamp (required) - Application deadline
+//   - officialWebsiteUrl: string (required, valid http/https URL or empty, max 500 chars)
+//   - status: string (required, enum: ['Active', 'Closing Soon', 'Closed'])
+//   - language: string (required, enum: ['en', 'ta'])
+//
+// Collection: categories
+// Document ID: {categoryId}
+// Fields:
+//   - name: string (required, 1..100 chars) - Category label
+//   - slug: string (optional, 1..100 chars) - URL/filter slug
+//   - description: string (optional, 0..500 chars) - Category description
+//   - icon: string (optional, 0..100 chars) - Icon identifier
+//   - order: int (optional, 0..1000) - Sort order
+//
+// Collection: bookmarks
+// Document ID: {bookmarkId}
+// Fields:
+//   - userId: string (required, == request.auth.uid, immutable) - Owner UID
+//   - noticeId: string (required, 1..128 chars, immutable) - Bookmarked notice ID
+//   - noticeTitle: string (optional, 0..200 chars) - Denormalized title
+//   - createdAt: timestamp (optional, immutable) - When bookmarked
+//
+// Collection: checklists
+// Document ID: {checklistId}
+// Fields:
+//   - userId: string (required, == request.auth.uid, immutable) - Owner UID
+//   - noticeId: string (required, 1..128 chars, immutable) - Related notice ID
+//   - noticeTitle: string (required, 0..200 chars) - Denormalized title
+//   - label: string (required, 1..300 chars) - Checklist item text
+//   - completed: bool (required) - Completion state
+//
+// Collection: notifications
+// Document ID: {notificationId}
+// Fields:
+//   - title: string (required, 1..200 chars) - Notification headline
+//   - body: string (required, 1..2000 chars) - Notification message body
+//   - noticeId: string (optional, 0..128 chars) - Optional linked notice ID
+//   - createdAt: timestamp (optional) - Creation timestamp
+//   - language: string (optional, enum: ['en', 'ta']) - Target language
+//
+// Collection: faqs
+// Document ID: {faqId}
+// Fields:
+//   - question: string (required, 1..500 chars) - FAQ question
+//   - answer: string (required, 1..5000 chars) - FAQ answer
+//   - order: int (optional, 0..1000) - Display order
+//   - language: string (optional, enum: ['en', 'ta']) - Content language
+//
+// Collection: feedback
+// Document ID: {feedbackId}
+// Fields:
+//   - userId: string (required, == request.auth.uid, immutable) - Submitter UID
+//   - rating: int (required, 1..5) - Star rating
+//   - message: string (required, 1..2000 chars) - Feedback text
+//   - createdAt: timestamp (optional, immutable) - Submission time
+//   - status: string (optional, enum: ['new', 'reviewed', 'resolved']) - Admin triage status
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user has role == 'admin' in /users/{uid}
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Validate required fields exist in request.resource.data
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed fields (prevents schema pollution)
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a string field's type and length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate an optional string field (absent or valid string within bounds)
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    // Validate an optional timestamp field
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] is timestamp;
+    }
+
+    // Validate email format and max length
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate URL format (http/https) or allow empty string
+    function isValidOptionalUrl(url) {
+      return url is string &&
+        url.size() <= 500 &&
+        (url == "" || url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    // Validate a list has a bounded maximum size
+    function isValidList(list, maxSize) {
+      return list is list && list.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators (called on both create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['name', 'email', 'role', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        hasRequiredFields(['name', 'email', 'role', 'preferredLanguage']) &&
+        isValidString(data.name, 1, 100) &&
+        isValidEmail(data.email) &&
+        data.role in ['user', 'admin'] &&
+        data.preferredLanguage in ['en', 'ta'] &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidNotice(data) {
+      return hasOnlyAllowedFields([
+          'title', 'description', 'simpleSummary', 'category',
+          'eligibility', 'requiredDocuments', 'applicationSteps',
+          'publishedDate', 'lastDate', 'officialWebsiteUrl',
+          'status', 'language'
+        ]) &&
+        hasRequiredFields([
+          'title', 'description', 'simpleSummary', 'category',
+          'eligibility', 'requiredDocuments', 'applicationSteps',
+          'publishedDate', 'lastDate', 'officialWebsiteUrl',
+          'status', 'language'
+        ]) &&
+        isValidString(data.title, 1, 200) &&
+        isValidString(data.description, 1, 10000) &&
+        isValidString(data.simpleSummary, 1, 2000) &&
+        isValidString(data.category, 1, 100) &&
+        isValidList(data.eligibility, 50) &&
+        isValidList(data.requiredDocuments, 50) &&
+        isValidList(data.applicationSteps, 50) &&
+        data.publishedDate is timestamp &&
+        data.lastDate is timestamp &&
+        isValidOptionalUrl(data.officialWebsiteUrl) &&
+        data.status in ['Active', 'Closing Soon', 'Closed'] &&
+        data.language in ['en', 'ta'];
+    }
+
+    function isValidCategory(data) {
+      return hasOnlyAllowedFields(['name', 'slug', 'description', 'icon', 'order']) &&
+        hasRequiredFields(['name']) &&
+        isValidString(data.name, 1, 100) &&
+        isValidOptionalString(data, 'slug', 1, 100) &&
+        isValidOptionalString(data, 'description', 0, 500) &&
+        isValidOptionalString(data, 'icon', 0, 100) &&
+        (!('order' in data) || (data.order is int && data.order >= 0 && data.order <= 1000));
+    }
+
+    function isValidBookmark(data) {
+      return hasOnlyAllowedFields(['userId', 'noticeId', 'noticeTitle', 'createdAt']) &&
+        hasRequiredFields(['userId', 'noticeId']) &&
+        isValidString(data.userId, 1, 128) &&
+        isValidString(data.noticeId, 1, 128) &&
+        isValidOptionalString(data, 'noticeTitle', 0, 200) &&
+        isValidOptionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidChecklistItem(data) {
+      return hasOnlyAllowedFields(['userId', 'noticeId', 'noticeTitle', 'label', 'completed']) &&
+        hasRequiredFields(['userId', 'noticeId', 'noticeTitle', 'label', 'completed']) &&
+        isValidString(data.userId, 1, 128) &&
+        isValidString(data.noticeId, 1, 128) &&
+        isValidString(data.noticeTitle, 0, 200) &&
+        isValidString(data.label, 1, 300) &&
+        data.completed is bool;
+    }
+
+    function isValidNotification(data) {
+      return hasOnlyAllowedFields(['title', 'body', 'noticeId', 'createdAt', 'language']) &&
+        hasRequiredFields(['title', 'body']) &&
+        isValidString(data.title, 1, 200) &&
+        isValidString(data.body, 1, 2000) &&
+        isValidOptionalString(data, 'noticeId', 0, 128) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        (!('language' in data) || data.language in ['en', 'ta']);
+    }
+
+    function isValidFaq(data) {
+      return hasOnlyAllowedFields(['question', 'answer', 'order', 'language']) &&
+        hasRequiredFields(['question', 'answer']) &&
+        isValidString(data.question, 1, 500) &&
+        isValidString(data.answer, 1, 5000) &&
+        (!('order' in data) || (data.order is int && data.order >= 0 && data.order <= 1000)) &&
+        (!('language' in data) || data.language in ['en', 'ta']);
+    }
+
+    function isValidFeedback(data) {
+      return hasOnlyAllowedFields(['userId', 'rating', 'message', 'createdAt', 'status']) &&
+        hasRequiredFields(['userId', 'rating', 'message']) &&
+        isValidString(data.userId, 1, 128) &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        isValidString(data.message, 1, 2000) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        (!('status' in data) || data.status in ['new', 'reviewed', 'resolved']);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Users (contains PII - strictly owner or admin read)
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      // Regular users may only create their own profile with role == 'user'
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data) &&
+        ((isOwner(userId) && request.resource.data.role == 'user') || isAdmin());
+      // Regular users may update their own profile but cannot change role or createdAt
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data) &&
+        (
+          (isOwner(userId) &&
+            request.resource.data.role == resource.data.role &&
+            areImmutableFieldsUnchanged(['createdAt'])) ||
+          isAdmin()
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 2. Notices (publicly readable government notices; admin-only writes)
+    match /notices/{noticeId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidNotice(request.resource.data);
+      allow update: if isAdmin() && isValidNotice(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // 3. Categories (publicly readable; admin-only writes)
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidCategory(request.resource.data);
+      allow update: if isAdmin() && isValidCategory(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // 4. Bookmarks (authenticated owner can read, create, delete)
+    match /bookmarks/{bookmarkId} {
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow create: if isAuthenticated() &&
+        isValidBookmark(request.resource.data) &&
+        request.resource.data.userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // 5. Checklists (authenticated owner can read, create, update, delete)
+    match /checklists/{checklistId} {
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow create: if isAuthenticated() &&
+        isValidChecklistItem(request.resource.data) &&
+        request.resource.data.userId == request.auth.uid;
+      allow update: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid &&
+        isValidChecklistItem(request.resource.data) &&
+        areImmutableFieldsUnchanged(['userId', 'noticeId']);
+      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // 6. Notifications (authenticated read; admin-only writes)
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() && isValidNotification(request.resource.data);
+      allow update: if isAdmin() && isValidNotification(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // 7. FAQs (publicly readable; admin-only writes)
+    match /faqs/{faqId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidFaq(request.resource.data);
+      allow update: if isAdmin() && isValidFaq(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // 8. Feedback (owner create/read; admin read/update/delete)
+    match /feedback/{feedbackId} {
+      allow read: if (isAuthenticated() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isAuthenticated() &&
+        isValidFeedback(request.resource.data) &&
+        request.resource.data.userId == request.auth.uid &&
+        (!('status' in request.resource.data) || request.resource.data.status == 'new');
+      allow update: if isAdmin() &&
+        isValidFeedback(request.resource.data) &&
+        areImmutableFieldsUnchanged(['userId', 'createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
